@@ -1,21 +1,24 @@
+
 import os
 import sqlite3
 import logging
-import secrets
+import asyncio
+import tempfile
+from pathlib import Path
 from datetime import datetime, timezone
+
+from magic_hour import Client
 
 from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LabeledPrice,
 )
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
-    PreCheckoutQueryHandler,
     ContextTypes,
     filters,
 )
@@ -25,17 +28,28 @@ from telegram.ext import (
 # ==========================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+MAGIC_HOUR_API_KEY = os.getenv("MAGIC_HOUR_API_KEY")
+
 OWNER_ID = 9028652069
 DB_NAME = "ali_video.db"
+
+MODEL = "ltx-2.5"
+RESOLUTION = "480p"
+VIDEO_DURATION = 5
+VIDEO_AUDIO = False
+
+# التجربة الأولى للمالك فقط
+OWNER_TEST_ENABLED = True
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("AliAI")
+
 
 # ==========================================
-# الخدمات والأسعار
+# الخدمات
 # ==========================================
 
 SERVICES = {
@@ -86,8 +100,14 @@ SERVICES = {
     },
 }
 
-# لا تفعّلها قبل ربط خدمات الإنتاج الحقيقية.
-PRODUCTION_ENABLED = False
+VIDEO_SERVICES = {
+    "video",
+    "cinema",
+    "gaming",
+    "intro",
+    "creative",
+}
+
 
 # ==========================================
 # قاعدة البيانات
@@ -145,6 +165,7 @@ def get_user(user_id):
         "SELECT points FROM users WHERE user_id = ?",
         (user_id,)
     )
+
     result = cur.fetchone()
     con.close()
 
@@ -171,16 +192,14 @@ def register_user(user_id, referrer=None):
             "SELECT user_id FROM users WHERE user_id = ?",
             (referrer,)
         )
+
         if cur.fetchone():
             valid_referrer = referrer
 
-    cur.execute(
-        """
+    cur.execute("""
         INSERT INTO users (user_id, points, referred_by)
         VALUES (?, 50, ?)
-        """,
-        (user_id, valid_referrer)
-    )
+    """, (user_id, valid_referrer))
 
     if valid_referrer:
         cur.execute(
@@ -190,20 +209,8 @@ def register_user(user_id, referrer=None):
 
     con.commit()
     con.close()
+
     return True
-
-
-def change_points(user_id, amount):
-    con = db()
-    cur = con.cursor()
-
-    cur.execute(
-        "UPDATE users SET points = points + ? WHERE user_id = ?",
-        (amount, user_id)
-    )
-
-    con.commit()
-    con.close()
 
 
 def create_order(user_id, service, description, payment_type, amount):
@@ -226,10 +233,67 @@ def create_order(user_id, service, description, payment_type, amount):
     ))
 
     order_id = cur.lastrowid
+
     con.commit()
     con.close()
 
     return order_id
+
+
+def update_order(order_id, status):
+    con = db()
+    cur = con.cursor()
+
+    cur.execute(
+        "UPDATE orders SET status = ? WHERE id = ?",
+        (status, order_id)
+    )
+
+    con.commit()
+    con.close()
+
+
+# ==========================================
+# Magic Hour Video Engine
+# ==========================================
+
+def generate_video_sync(prompt, download_dir):
+    """
+    هذه الدالة تعمل خارج حلقة Telegram.
+    لا تعِد إرسال الطلب تلقائياً عند حدوث خطأ.
+    """
+
+    if not MAGIC_HOUR_API_KEY:
+        raise RuntimeError("Magic Hour API key is missing")
+
+    client = Client(token=MAGIC_HOUR_API_KEY)
+
+    result = client.v1.text_to_video.generate(
+        end_seconds=VIDEO_DURATION,
+        style={
+            "prompt": prompt
+        },
+        aspect_ratio="16:9",
+        audio=VIDEO_AUDIO,
+        model=MODEL,
+        name="Ali AI Video",
+        resolution=RESOLUTION,
+        wait_for_completion=True,
+        download_outputs=True,
+        download_directory=download_dir,
+    )
+
+    paths = getattr(result, "downloaded_paths", None)
+
+    if not paths:
+        raise RuntimeError("Magic Hour did not return a downloaded video")
+
+    video_path = Path(paths[0])
+
+    if not video_path.is_file():
+        raise RuntimeError("Downloaded video file was not found")
+
+    return str(video_path)
 
 
 # ==========================================
@@ -239,17 +303,32 @@ def create_order(user_id, service, description, payment_type, amount):
 def main_keyboard():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🎬 الخدمات", callback_data="services"),
+            InlineKeyboardButton(
+                "🎬 الخدمات",
+                callback_data="services"
+            )
         ],
         [
-            InlineKeyboardButton("🪙 نقاطي", callback_data="balance"),
-            InlineKeyboardButton("🎁 الهدية اليومية", callback_data="daily"),
+            InlineKeyboardButton(
+                "🪙 نقاطي",
+                callback_data="balance"
+            ),
+            InlineKeyboardButton(
+                "🎁 الهدية اليومية",
+                callback_data="daily"
+            )
         ],
         [
-            InlineKeyboardButton("🔗 رابط الإحالة", callback_data="referral"),
+            InlineKeyboardButton(
+                "🔗 رابط الإحالة",
+                callback_data="referral"
+            )
         ],
         [
-            InlineKeyboardButton("👑 لوحة المالك", callback_data="admin"),
+            InlineKeyboardButton(
+                "👑 لوحة المالك",
+                callback_data="admin"
+            )
         ],
     ])
 
@@ -266,30 +345,13 @@ def services_keyboard():
         ])
 
     buttons.append([
-        InlineKeyboardButton("⬅️ القائمة الرئيسية", callback_data="home")
+        InlineKeyboardButton(
+            "⬅️ القائمة الرئيسية",
+            callback_data="home"
+        )
     ])
 
     return InlineKeyboardMarkup(buttons)
-
-
-def payment_keyboard(service_key):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🪙 الدفع بالنقاط",
-                callback_data=f"paypoints:{service_key}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "⭐ الدفع بالنجوم",
-                callback_data=f"paystars:{service_key}"
-            )
-        ],
-        [
-            InlineKeyboardButton("⬅️ رجوع", callback_data="services")
-        ]
-    ])
 
 
 # ==========================================
@@ -309,10 +371,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     is_new = register_user(user.id, referrer)
 
-    if is_new:
-        welcome = "🎉 حصلت على 50 نقطة ترحيبية!"
-    else:
-        welcome = "أهلاً بعودتك!"
+    welcome = (
+        "🎉 حصلت على 50 نقطة ترحيبية!"
+        if is_new
+        else "أهلاً بعودتك!"
+    )
 
     await update.message.reply_text(
         f"مرحباً {user.first_name} في Ali AI Video Editor 🤖\n\n"
@@ -323,7 +386,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# معالجة الأزرار
+# الأزرار
 # ==========================================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -335,6 +398,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "home":
         context.user_data.clear()
+
         await query.edit_message_text(
             "🏠 القائمة الرئيسية",
             reply_markup=main_keyboard()
@@ -352,10 +416,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         points = get_user(user_id)
 
         await query.edit_message_text(
-            f"🪙 رصيدك الحالي: {points} نقطة\n\n"
-            "⭐ النجوم رصيد دفع منفصل عن النقاط.",
+            f"🪙 رصيدك الحالي: {points} نقطة",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ رجوع", callback_data="home")]
+                [
+                    InlineKeyboardButton(
+                        "⬅️ رجوع",
+                        callback_data="home"
+                    )
+                ]
             ])
         )
         return
@@ -368,21 +436,19 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "SELECT last_daily FROM users WHERE user_id = ?",
             (user_id,)
         )
-        row = cur.fetchone()
 
+        row = cur.fetchone()
         today = datetime.now(timezone.utc).date().isoformat()
 
         if row and row[0] == today:
-            message = "🎁 استلمت هديتك اليومية اليوم. ارجع غداً!"
+            message = "🎁 استلمت هديتك اليوم. ارجع غداً!"
         else:
-            cur.execute(
-                """
+            cur.execute("""
                 UPDATE users
                 SET points = points + 10, last_daily = ?
                 WHERE user_id = ?
-                """,
-                (today, user_id)
-            )
+            """, (today, user_id))
+
             con.commit()
             message = "🎉 حصلت على 10 نقاط هدية!"
 
@@ -391,7 +457,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             message,
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ رجوع", callback_data="home")]
+                [
+                    InlineKeyboardButton(
+                        "⬅️ رجوع",
+                        callback_data="home"
+                    )
+                ]
             ])
         )
         return
@@ -403,16 +474,23 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "🔗 رابط الإحالة الخاص بك:\n\n"
             f"{link}\n\n"
-            "🎁 تحصل على 20 نقطة عند تسجيل مستخدم جديد من رابطك.",
+            "🎁 تحصل على 20 نقطة عند تسجيل مستخدم جديد.",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ رجوع", callback_data="home")]
+                [
+                    InlineKeyboardButton(
+                        "⬅️ رجوع",
+                        callback_data="home"
+                    )
+                ]
             ])
         )
         return
 
     if data == "admin":
         if user_id != OWNER_ID:
-            await query.edit_message_text("⛔ هذه اللوحة خاصة بمالك البوت.")
+            await query.edit_message_text(
+                "⛔ هذه اللوحة خاصة بمالك البوت."
+            )
             return
 
         con = db()
@@ -436,9 +514,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👥 المستخدمون: {users_count}\n"
             f"📦 الطلبات: {orders_count}\n"
             f"⏳ الطلبات المعلقة: {pending}\n\n"
-            "جميع خدمات المالك مجانية.",
+            "🧪 إنتاج الفيديو التجريبي متاح للمالك فقط.",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ رجوع", callback_data="home")]
+                [
+                    InlineKeyboardButton(
+                        "⬅️ رجوع",
+                        callback_data="home"
+                    )
+                ]
             ])
         )
         return
@@ -451,79 +534,41 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         service = SERVICES[key]
 
-        # إعفاء المالك من الدفع: لا نعرض الأسعار أو خيارات الدفع له.
-        if user_id == OWNER_ID:
-            context.user_data["selected_service"] = key
-            context.user_data["payment_method"] = "owner_free"
-            context.user_data["waiting_description"] = True
+        if user_id != OWNER_ID:
             await query.edit_message_text(
-                f"👑 {service['name']}\n\n"
-                "هذه الخدمة مجانية لك بصفتك مالك البوت.\n"
-                "📝 أرسل وصف طلبك الآن."
+                "🛠️ الخدمات قيد التجهيز حالياً.\n"
+                "لن يتم خصم نقاط أو نجوم منك.",
+                reply_markup=main_keyboard()
             )
             return
 
-        await query.edit_message_text(
-            f"{service['name']}\n\n"
-            f"🪙 السعر: {service['points']} نقطة\n"
-            f"⭐ السعر: {service['stars']} نجمة\n\n"
-            "اختر طريقة الدفع:",
-            reply_markup=payment_keyboard(key)
-        )
-        return
-
-    if data.startswith("paypoints:") or data.startswith("paystars:"):
-        method, key = data.split(":", 1)
-
-        if key not in SERVICES:
-            return
-
-        if not PRODUCTION_ENABLED:
-            await query.edit_message_text(
-                "🛠️ هذه الخدمة قيد التجهيز حالياً.\n\n"
-                "لن يتم خصم نقاط أو نجوم حتى يتم ربط خدمة الإنتاج الحقيقية."
-            )
-            return
-
+        context.user_data.clear()
         context.user_data["selected_service"] = key
-        context.user_data["payment_method"] = method
-
-        if user_id == OWNER_ID:
-            context.user_data["waiting_description"] = True
-            await query.edit_message_text(
-                "👑 حساب المالك: الخدمة مجانية.\n\n"
-                "أرسل وصف طلبك الآن."
-            )
-            return
-
-        service = SERVICES[key]
-
-        if method == "paypoints":
-            price = service["points"]
-            balance = get_user(user_id)
-
-            if balance < price:
-                await query.edit_message_text(
-                    f"رصيدك غير كافٍ.\n"
-                    f"السعر: {price} نقطة\n"
-                    f"رصيدك: {balance} نقطة"
-                )
-                return
-
-        else:
-            price = service["stars"]
-
         context.user_data["waiting_description"] = True
 
+        if key not in VIDEO_SERVICES:
+            context.user_data["waiting_description"] = False
+
+            await query.edit_message_text(
+                "هذه الخدمة لا يدعمها محرك الفيديو الحالي.\n"
+                "اختر صناعة الفيديو أو المشاهد السينمائية.",
+                reply_markup=services_keyboard()
+            )
+            return
+
         await query.edit_message_text(
-            "📝 أرسل وصف الخدمة التي تريد تنفيذها.\n\n"
-            "مثال: أريد لوغو أنمي باسم Ali."
+            f"👑 {service['name']}\n\n"
+            "🧪 تجربة إنتاج فيديو حقيقية.\n"
+            "المدة: 5 ثوانٍ.\n"
+            "الجودة: 480p.\n"
+            "الموديل: LTX-2.5.\n\n"
+            "📝 أرسل وصف الفيديو الآن."
         )
         return
 
 
 # ==========================================
-# استقبال وصف الخدمة
+# استقبال الوصف وإنتاج الفيديو
 # ==========================================
 
 async def receive_description(
@@ -534,187 +579,105 @@ async def receive_description(
         return
 
     user_id = update.effective_user.id
-    description = update.message.text.strip()
+
+    if user_id != OWNER_ID or not OWNER_TEST_ENABLED:
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            "الخدمة غير متاحة حالياً.",
+            reply_markup=main_keyboard()
+        )
+        return
+
+    description = (update.message.text or "").strip()
 
     if len(description) < 3:
-        await update.message.reply_text("اكتب وصفاً أوضح من فضلك.")
+        await update.message.reply_text(
+            "اكتب وصفاً أوضح من فضلك."
+        )
+        return
+
+    if len(description) > 2000:
+        await update.message.reply_text(
+            "الوصف طويل جداً. اختصره إلى 2000 حرف."
+        )
         return
 
     key = context.user_data.get("selected_service")
-    method = context.user_data.get("payment_method")
 
-    if key not in SERVICES:
-        context.user_data.clear()
-        await update.message.reply_text("انتهت الجلسة. ابدأ من جديد.")
-        return
-
-    service = SERVICES[key]
-
-    if user_id == OWNER_ID:
-        order_id = create_order(
-            user_id, key, description, "owner_free", 0
-        )
-
+    if key not in VIDEO_SERVICES:
         context.user_data.clear()
 
         await update.message.reply_text(
-            f"👑 تم تسجيل طلبك المجاني رقم {order_id}.\n"
-            "سيتم تنفيذه بعد ربط خدمة الإنتاج.",
-            reply_markup=main_keyboard()
+            "هذه الخدمة غير مدعومة بمحرك الفيديو."
         )
         return
 
-    if not PRODUCTION_ENABLED:
-        context.user_data.clear()
-        await update.message.reply_text(
-            "الخدمة غير جاهزة بعد، لذلك لم يتم خصم أي رصيد.",
-            reply_markup=main_keyboard()
-        )
-        return
-
-    if method == "paypoints":
-        price = service["points"]
-        balance = get_user(user_id)
-
-        if balance < price:
-            context.user_data.clear()
-            await update.message.reply_text(
-                "رصيد النقاط غير كافٍ.",
-                reply_markup=main_keyboard()
-            )
-            return
-
-        change_points(user_id, -price)
-
-        order_id = create_order(
-            user_id, key, description, "points", price
-        )
-
+    if not MAGIC_HOUR_API_KEY:
         context.user_data.clear()
 
         await update.message.reply_text(
-            f"تم تسجيل الطلب رقم {order_id}.\n"
-            "سيتم إرساله إلى نظام الإنتاج.",
-            reply_markup=main_keyboard()
+            "⚠️ مفتاح Magic Hour غير موجود في إعدادات الاستضافة."
         )
         return
 
-    if method == "paystars":
-        price = service["stars"]
-        order_id = create_order(
-            user_id, key, description, "stars", price
-        )
-
-        payload = f"ali-order-{order_id}-{secrets.token_hex(8)}"
-
-        context.user_data.clear()
-
-        context.bot_data.setdefault("star_orders", {})
-        context.bot_data["star_orders"][payload] = order_id
-
-        await context.bot.send_invoice(
-            chat_id=user_id,
-            title=service["name"][:32],
-            description=description[:255],
-            payload=payload,
-            currency="XTR",
-            prices=[LabeledPrice("الخدمة", price)],
-            provider_token=""
-        )
-
-        return
-
-
-# ==========================================
-# Telegram Stars
-# ==========================================
-
-async def precheckout(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    query = update.pre_checkout_query
-    payload = query.invoice_payload
-
-    order_id = context.bot_data.get(
-        "star_orders", {}
-    ).get(payload)
-
-    if not order_id:
-        await query.answer(
-            ok=False,
-            error_message="الطلب غير صالح أو انتهت صلاحيته."
-        )
-        return
-
-    await query.answer(ok=True)
-
-
-async def successful_payment(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    payment = update.message.successful_payment
-    user_id = update.effective_user.id
-
-    payload = payment.invoice_payload
-    order_id = context.bot_data.get(
-        "star_orders", {}
-    ).get(payload)
-
-    if not order_id:
-        await update.message.reply_text(
-            "تم استلام إشعار الدفع، لكن تعذر مطابقة الطلب. تواصل مع الدعم."
-        )
-        return
-
-    con = db()
-    cur = con.cursor()
-
-    cur.execute(
-        "SELECT status FROM orders WHERE id = ? AND user_id = ?",
-        (order_id, user_id)
-    )
-    row = cur.fetchone()
-
-    if not row or row[0] != "pending":
-        con.close()
-        await update.message.reply_text(
-            "تمت معالجة هذا الطلب سابقاً أو أنه غير صالح."
-        )
-        return
-
-    cur.execute(
-        """
-        INSERT OR IGNORE INTO payments
-        (charge_id, user_id, order_id, stars, created_at)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (
-            payment.telegram_payment_charge_id,
-            user_id,
-            order_id,
-            payment.total_amount,
-            datetime.now(timezone.utc).isoformat()
-        )
+    order_id = create_order(
+        user_id,
+        key,
+        description,
+        "owner_test",
+        0
     )
 
-    cur.execute(
-        "UPDATE orders SET status = 'paid' WHERE id = ?",
-        (order_id,)
-    )
-
-    con.commit()
-    con.close()
-
-    context.bot_data.get("star_orders", {}).pop(payload, None)
+    context.user_data.clear()
 
     await update.message.reply_text(
-        f"⭐ تم تأكيد دفع {payment.total_amount} نجمة.\n"
-        f"رقم طلبك: {order_id}\n"
-        "سيتم تنفيذ الخدمة بعد توفر محرك الإنتاج.",
-        reply_markup=main_keyboard()
+        f"🎬 بدأ تجهيز الفيديو!\n"
+        f"رقم الطلب: {order_id}\n"
+        f"الموديل: LTX-2.5\n"
+        f"الجودة: 480p\n"
+        f"المدة: 5 ثوانٍ\n\n"
+        "قد يستغرق الإنتاج بعض الوقت."
     )
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            video_path = await asyncio.to_thread(
+                generate_video_sync,
+                description,
+                temp_dir
+            )
+
+            with open(video_path, "rb") as video_file:
+                await update.message.reply_video(
+                    video=video_file,
+                    caption=(
+                        "🎉 تم إنتاج الفيديو بنجاح!\n"
+                        f"رقم الطلب: {order_id}\n"
+                        "Ali AI Video Editor 🤖"
+                    ),
+                    read_timeout=180,
+                    write_timeout=180,
+                    connect_timeout=30,
+                )
+
+        update_order(order_id, "completed")
+
+    except Exception:
+        logger.exception(
+            "Video generation failed for order %s",
+            order_id
+        )
+
+        update_order(order_id, "failed")
+
+        await update.message.reply_text(
+            "⚠️ تعذر إكمال إنتاج الفيديو.\n"
+            f"رقم الطلب: {order_id}\n\n"
+            "راجع سجل FadeHost لمعرفة سبب الخطأ.\n"
+            "لم يتم خصم نقاط من حسابك."
+        )
 
 
 # ==========================================
@@ -724,7 +687,12 @@ async def successful_payment(
 def main():
     if not TOKEN:
         raise RuntimeError(
-            "لم يتم العثور على TELEGRAM_BOT_TOKEN في Secrets."
+            "لم يتم العثور على TELEGRAM_BOT_TOKEN."
+        )
+
+    if not MAGIC_HOUR_API_KEY:
+        raise RuntimeError(
+            "لم يتم العثور على MAGIC_HOUR_API_KEY."
         )
 
     init_db()
@@ -736,17 +704,6 @@ def main():
     app.add_handler(CallbackQueryHandler(buttons))
 
     app.add_handler(
-        PreCheckoutQueryHandler(precheckout)
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.SUCCESSFUL_PAYMENT,
-            successful_payment
-        )
-    )
-
-    app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             receive_description
@@ -754,6 +711,7 @@ def main():
     )
 
     logger.info("Ali AI Video Editor is running...")
+
     app.run_polling()
 
 
