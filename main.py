@@ -1,4 +1,3 @@
-
 import os
 import sqlite3
 import logging
@@ -451,6 +450,18 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         service = SERVICES[key]
+
+        # إعفاء المالك من الدفع: لا نعرض الأسعار أو خيارات الدفع له.
+        if user_id == OWNER_ID:
+            context.user_data["selected_service"] = key
+            context.user_data["payment_method"] = "owner_free"
+            context.user_data["waiting_description"] = True
+            await query.edit_message_text(
+                f"👑 {service['name']}\n\n"
+                "هذه الخدمة مجانية لك بصفتك مالك البوت.\n"
+                "📝 أرسل وصف طلبك الآن."
+            )
+            return
 
         await query.edit_message_text(
             f"{service['name']}\n\n"
